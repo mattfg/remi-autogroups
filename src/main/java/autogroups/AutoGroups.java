@@ -67,10 +67,10 @@ public class AutoGroups
         if (dumpIds.get()) dump();
 
         try {
-            // a group is a set of item ids which will be baked into the remi file
-			List<Set<String>> groups = new ArrayList<>(getDyeGroups(recipes, provider));
+            // a group is a set of items which will be baked into the remi file
+			List<Set<Item>> groups = new ArrayList<>(getDyeGroups(recipes, provider));
 
-            if(groupByShape.get()) {
+            if(groupByShape.get()) {`
                 groups.addAll(groupAllByShape(recipes, provider));
             } else {
                 groups.addAll(groupAllByMaterial(recipes, provider));
@@ -89,10 +89,10 @@ public class AutoGroups
     // we want to put all the base blocks and result blocks for a given group in the same group
     // how do we know what forms "a given group"?
     // they're in the same group if one can be dyed into the other
-    // returns a stream of String[] where each array has two elements.
+    // returns a stream of Item[] where each array has two elements.
     //      the first element is the "base item" for the recipe
     //      the second element is the "result" of the recipe
-    private static Stream<String[]> getDyeRecipeComponents(
+    private static Stream<Item[]> getDyeRecipeComponents(
         RecipeHolder<CraftingRecipe> holder,
         HolderLookup.Provider registries
     ) {
@@ -141,10 +141,10 @@ public class AutoGroups
 
         // finally, construct a pair of baseItem -> output for each of those options
         return baseItemOptions.stream()
-            .map(baseItem -> new String[] { getId(baseItem), getId(recipeOutput) });
+            .map(baseItem -> new Item[] { baseItem, recipeOutput });
     }
 
-    private static Set<Set<String>> getDyeGroups(RecipeManager recipes, HolderLookup.Provider registries)
+    private static Set<Set<Item>> getDyeGroups(RecipeManager recipes, HolderLookup.Provider registries)
     {
         var dyedPairs = recipes.getAllRecipesFor(RecipeType.CRAFTING).stream()
             .flatMap(holder -> getDyeRecipeComponents(holder, registries))
@@ -158,10 +158,10 @@ public class AutoGroups
         //      ...
         // }
         // we're going to take those groups and deduplicate them and then we'll have our groups!
-        Map<String, Set<String>> masterList = new HashMap<>();
+        Map<Item, Set<Item>> masterList = new HashMap<>();
         // now we assemble one group at a time
-        for (String[] pair : dyedPairs) {
-            Set<String> group = new TreeSet<>(Arrays.asList(pair));
+        for (Item[] pair : dyedPairs) {
+            Set<Item> group = new HashSet<>(Arrays.asList(pair));
             // say our recipe is glass+dye = dyed glass
             // first look up the group for glass (pair[0], the base item)
             var groupInProgress = masterList.getOrDefault(pair[0], Set.of());
@@ -175,7 +175,7 @@ public class AutoGroups
             // because remember this map is item -> group_containing_item
             // so when we add a new item to group_containing_item, we have to go back and update
             // the map so that it points to that group too.
-            for (String member : group) {
+            for (Item member : group) {
                 masterList.put(member, group);
             }
         }
@@ -186,7 +186,7 @@ public class AutoGroups
     //   if it's a stonecutter recipe, try to find the matching crafting table recipe
     //   then, see if there's a wood recipe in the same shape with the corresponding output
     //   if so, also add that
-    static List<Set<String>> groupAllByShape(
+    static List<Set<Item>> groupAllByShape(
         RecipeManager manager,
         HolderLookup.Provider registries
     ) {
@@ -197,15 +197,15 @@ public class AutoGroups
         // outputs that a stonecutter can make; we only group crafting recipes
         // whose output is also cuttable
         var cutterOutputs = manager.getAllRecipesFor(RecipeType.STONECUTTING).stream()
-           .map(recipe -> getId(recipe.value().getResultItem(registries).getItem()))
+           .map(recipe -> recipe.value().getResultItem(registries).getItem())
            .collect(Collectors.toSet());
 
-        Map<String, Set<String>> shapes = new HashMap<>();
+        Map<String, Set<Item>> shapes = new HashMap<>();
         for (RecipeHolder<CraftingRecipe> holder : manager.getAllRecipesFor(RecipeType.CRAFTING)) {
             var recipe = holder.value();
             if(recipe.getIngredients().size() > 1) {
-                String output = getId(recipe.getResultItem(registries)
-                    .getItem());
+                Item output = recipe.getResultItem(registries)
+                    .getItem();
                 if (cutterOutputs.contains(output)) {
                     String shape = shapeOf(holder.value());
                     shapes.computeIfAbsent(shape, k -> new HashSet<>())
@@ -215,7 +215,7 @@ public class AutoGroups
         }
         return shapes.values().stream()
             .filter(members -> members.size() > 1)   // one material isn't a group
-            .<Set<String>>map(TreeSet::new)
+            .<Set<Item>>map(HashSet::new)
             .toList();
     }
 
@@ -276,22 +276,22 @@ public class AutoGroups
     //   wood can't be cut, so also check the crafting table:
     //   if a recipe uses only one kind of block, and has the same shape as the recipe
     //   for something cuttable, then its output goes in that block's group too
-    static List<Set<String>> groupAllByMaterial(
+    static List<Set<Item>> groupAllByMaterial(
         RecipeManager manager,
         HolderLookup.Provider registries
     ) {
         // material -> { material, stairs, slab, ... }
-        Map<String, Set<String>> materials = new HashMap<>();
+        Map<Item, Set<Item>> materials = new HashMap<>();
         // outputs that a stonecutter can make; we need these to know which shapes count
-        Set<String> cutterOutputs = new HashSet<>();
+        Set<Item> cutterOutputs = new HashSet<>();
 
         // populate cutterOutputs and materials
         for (RecipeHolder<StonecutterRecipe> holder : manager.getAllRecipesFor(RecipeType.STONECUTTING)) {
-            String output = getId(holder.value().getResultItem(registries).getItem());
+            Item output = holder.value().getResultItem(registries).getItem();
             cutterOutputs.add(output);
             for (Ingredient ingredient : holder.value().getIngredients()) {
                 for (ItemStack stack : ingredient.getItems()) { // this should only be one item but we'll let jit decide
-                    materials.computeIfAbsent(getId(stack.getItem()), k -> new HashSet<>(Set.of(k)))
+                    materials.computeIfAbsent(stack.getItem(), k -> new HashSet<>(Set.of(k)))
                              .add(output);
                 }
             }
@@ -304,7 +304,7 @@ public class AutoGroups
         var cuttableShapes = craftingRecipes.stream()
             .filter(holder -> // find recipes that produce something also produced by a stonecutter
                 cutterOutputs.contains(
-                    getId(holder.value().getResultItem(registries).getItem())))
+                    holder.value().getResultItem(registries).getItem()))
             .map(holder -> shapeOf(holder.value()))
             .collect(Collectors.toSet());
 
@@ -329,8 +329,8 @@ public class AutoGroups
                     {
                         // set material -> { ... recipeOutput ... }
                         // by which I mean add recipeOutput to the set that material maps to
-                        materials.computeIfAbsent(getId(material), k -> new HashSet<>(Set.of(k)))
-                            .add(getId(recipeOutput));
+                        materials.computeIfAbsent(material, k -> new HashSet<>(Set.of(k)))
+                            .add(recipeOutput);
                     }
                 }
             }
@@ -338,18 +338,17 @@ public class AutoGroups
 
         return materials.values().stream()
             .filter(members -> members.size() > 1)   // a material by itself isn't a group
-            .<Set<String>>map(TreeSet::new)
+            .<Set<Item>>map(HashSet::new)
             .toList();
     }
 
     // jei/emi entries that show up multiple times with different data values but the same item id, like minecraft:potion
-    static List<Set<String>> getVariants()
+    static List<Set<Item>> getVariants()
     {
-        Map<String, Integer> counts = new HashMap<>();
+        Map<Item, Integer> counts = new HashMap<>();
         for (EmiStack stack : EmiApi.getIndexStacks()) {
             if (stack.getItemStack().isEmpty()) continue;
-            ResourceLocation id = stack.getId();
-            counts.merge(getId(id), 1, Integer::sum);
+            counts.merge(stack.getItemStack().getItem(), 1, Integer::sum);
         }
         return counts.entrySet().stream()
              .filter(entry -> entry.getValue() > 1)
@@ -357,7 +356,7 @@ public class AutoGroups
              .toList();
     }
 
-    static void writeGroups(Path dir, List<Set<String>> groups)
+    static void writeGroups(Path dir, List<Set<Item>> groups)
         throws IOException
     {
         Files.createDirectories(dir);
@@ -368,12 +367,17 @@ public class AutoGroups
         }
         var gson = new Gson();
         int n = 0;
-        for (Set<String> group : groups) {
+        for (Set<Item> group : groups) {
+            // the items only become id strings here, when we serialize
+            var contents = group.stream()
+                .map(AutoGroups::getId)
+                .sorted()
+                .toList();
             var json = Map.of(
                 "id", "autogroups:g" + n,
                 "type", "remi:group",
                 "priority", 1,
-                "contents", group);
+                "contents", contents);
             Files.writeString(dir.resolve("g" + n + ".json"), gson.toJson(json));
             n++;
         }
