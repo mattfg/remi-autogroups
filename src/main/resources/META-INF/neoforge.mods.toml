@@ -1,0 +1,20 @@
+modLoader="javafml"
+loaderVersion="[4,)"
+license="MIT"
+[[mods]]
+modId="autogroups"
+version="7.0"
+displayName="Auto Groups"
+description="Generates REMI stack groups for color sets, dyeing and stonecutting."
+[[mixins]]
+config="autogroups.mixins.json"
+[[dependencies.autogroups]]
+modId="emi"
+type="required"
+ordering="AFTER"
+side="CLIENT"
+[[dependencies.autogroups]]
+modId="remi"
+type="required"
+ordering="AFTER"
+side="CLIENT"
