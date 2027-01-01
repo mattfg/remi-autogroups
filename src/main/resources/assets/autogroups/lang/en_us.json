@@ -1,1 +1,2 @@
-{"autogroups.configuration.title":"Auto Groups","autogroups.configuration.groupByShape":"Group stonecutter results by shape","autogroups.configuration.dumpIds":"Dump JEI IDs"}
+{"autogroups.configuration.title":"Auto Groups","autogroups.configuration.groupByShape":"Group stonecutter results by shape","autogroups.configuration.dumpIds":"Dump JEI IDs","autogroups.configuration.suppressedGroups": "Suppressed groups",
+  "autogroups.configuration.skippedBlocks": "Skipped blocks (block=n)"}

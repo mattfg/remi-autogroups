@@ -44,6 +44,7 @@ public class AutoGroups
     // dumpIds true: when we generate the groups, also dump a list of all the JEI entries that are currently loaded. can help debug/create new groups
     // dumpIds false: don't do that
     static ModConfigSpec.BooleanValue groupByShape, dumpIds;
+    static ModConfigSpec.ConfigValue<List<? extends String>> suppressedGroups, skippedBlocks;
     static volatile RecipeManager recipes;
     static volatile HolderLookup.Provider provider;
 
@@ -53,12 +54,49 @@ public class AutoGroups
             .define("groupByShape", false);
         dumpIds = builder.comment("dump JEI entries to logs folder")
             .define("dumpIds", false);
+        suppressedGroups = builder.comment("Names of groups that are not written")
+            .defineListAllowEmpty("suppressedGroups", List.of(), () -> "", o -> o instanceof String);
+        skippedBlocks = builder.comment("block=n leaves the block out of the first n groups that would include it")
+            .defineListAllowEmpty("skippedBlocks", List.of(), () -> "minecraft:stone=1",
+            o -> o instanceof String entry && entry.matches("[a-z0-9_.-]+:[a-z0-9_./-]+=\\d{1,6}"));
+
         container.registerConfig(ModConfig.Type.CLIENT, builder.build());
         container.registerExtensionPoint(IConfigScreenFactory.class, ConfigurationScreen::new);
         NeoForge.EVENT_BUS.addListener((RecipesUpdatedEvent event) -> {
             recipes = event.getRecipeManager();
             provider = Minecraft.getInstance().level.registryAccess();
         });
+    }
+
+    private static class Group
+    {
+        private final Set<Item> items;
+        private String name;
+        public Group(Set<Item> items)
+        {
+            this.items = items;
+            this.name = null;
+        }
+
+        public String name() {
+	        return Objects.requireNonNullElseGet(name, this::guessName);
+        }
+
+        private String guessName()
+        {
+            var stackName = new ItemStack(
+                    items.stream()
+                        .min(Comparator.comparing(
+                                (Item item) -> getId(item).startsWith("minecraft:") == false)
+                                .thenComparingInt(item -> getId(item).length()))
+                        .get())
+                .getDisplayName();
+            var strippedName = COLORS.matcher(stackName.getString())
+                .replaceAll("")
+                .trim();
+            return strippedName
+                .replaceAll("\\W+", "_");
+        }
     }
 
     /** gets called after EMI has finishes indexing but before REMI reloads*/
@@ -68,21 +106,51 @@ public class AutoGroups
 
         try {
             // a group is a set of items which will be baked into the remi file
-			List<Set<Item>> groups = new ArrayList<>(getDyeGroups(recipes, provider));
+            List<Group> groups = new ArrayList<>(inStableOrder(getDyeGroups(recipes, provider)));
 
-            if(groupByShape.get()) {`
-                groups.addAll(groupAllByShape(recipes, provider));
+            if(groupByShape.get()) {
+                groups.addAll(inStableOrder(groupAllByShape(recipes, provider)));
             } else {
-                groups.addAll(groupAllByMaterial(recipes, provider));
+                groups.addAll(inStableOrder(groupAllByMaterial(recipes, provider)));
             }
 
-            groups.addAll(getVariants());
+            groups.addAll(inStableOrder(getVariants()));
+
+            skipBlocks(groups);
 
             writeGroups(FMLPaths.CONFIGDIR.get().resolve("remi/stack_groups/autogroups"), groups);
         } catch (Exception e) {
             // if we didn't catch this it would crash jei which would be kind of rude
             LOGGER.error("could not generate stack groups", e);
         }
+    }
+
+    private static List<Group> inStableOrder(Collection<Group> groups)
+    {
+         return groups.stream()
+             .sorted(Comparator.comparing((Group group) ->
+                 group.items.stream().map(AutoGroups::getId).sorted().collect(Collectors.joining(","))))
+             .toList();
+    }
+
+    // we add the blocks to every group and remi takes care of only putting it in one,
+    // so we can just remove it from the first n groups
+    private static void skipBlocks(List<Group> groups)
+    {
+         Map<String, Integer> skipsLeft = new HashMap<>();
+         for (String entry : skippedBlocks.get()) {
+             String[] parts = entry.split("=");
+             skipsLeft.merge(parts[0], Integer.parseInt(parts[1]), Integer::sum);
+         }
+         for (Group group : groups) {
+             group.items.removeIf(item -> {
+                 String id = getId(item);
+                 int left = skipsLeft.getOrDefault(id, 0);
+                 if (left > 0) skipsLeft.put(id, left - 1);
+                 return left > 0;
+             });
+         }
+         groups.removeIf(group -> group.items.isEmpty());
     }
 
     // a dyedPair is a base block (the thing that gets dyed) and the result block
@@ -141,10 +209,16 @@ public class AutoGroups
 
         // finally, construct a pair of baseItem -> output for each of those options
         return baseItemOptions.stream()
+            .filter(baseItem -> baseItem instanceof BlockItem && baseItem != recipeOutput)
             .map(baseItem -> new Item[] { baseItem, recipeOutput });
     }
 
-    private static Set<Set<Item>> getDyeGroups(RecipeManager recipes, HolderLookup.Provider registries)
+    final static Pattern COLORS = Pattern.compile(
+        "\\b(white|orange|magenta|light.?blue|yellow|lime|pink|light.?gray|gray|cyan|purple|blue|brown|green|red|black)\\b",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    private static Set<Group> getDyeGroups(RecipeManager recipes, HolderLookup.Provider registries)
     {
         var dyedPairs = recipes.getAllRecipesFor(RecipeType.CRAFTING).stream()
             .flatMap(holder -> getDyeRecipeComponents(holder, registries))
@@ -158,24 +232,28 @@ public class AutoGroups
         //      ...
         // }
         // we're going to take those groups and deduplicate them and then we'll have our groups!
-        Map<Item, Set<Item>> masterList = new HashMap<>();
+        Map<Item, Group> masterList = new HashMap<>();
         // now we assemble one group at a time
         for (Item[] pair : dyedPairs) {
-            Set<Item> group = new HashSet<>(Arrays.asList(pair));
+            var groupItems = new HashSet<>(Arrays.asList(pair));
+            Group group = new Group(groupItems);
             // say our recipe is glass+dye = dyed glass
             // first look up the group for glass (pair[0], the base item)
-            var groupInProgress = masterList.getOrDefault(pair[0], Set.of());
+            if(masterList.containsKey(pair[0])) {
+                group.items.addAll(masterList.get(pair[0]).items);
+            }
             // add all of that group to our temp
-            group.addAll(groupInProgress);
             // then look up the group for dyed glass (pair[1], the result)
             // and also add all of *that* group to our temp
-            group.addAll(masterList.getOrDefault(pair[1], Set.of()));
+            if(masterList.containsKey(pair[1])) {
+                group.items.addAll(masterList.get(pair[1]).items);
+            }
             // now that we've combined those two groups, we're going to go back
             // and re-sync all the keys so that they point to the new combined group
             // because remember this map is item -> group_containing_item
             // so when we add a new item to group_containing_item, we have to go back and update
             // the map so that it points to that group too.
-            for (Item member : group) {
+            for (Item member : group.items) {
                 masterList.put(member, group);
             }
         }
@@ -186,7 +264,7 @@ public class AutoGroups
     //   if it's a stonecutter recipe, try to find the matching crafting table recipe
     //   then, see if there's a wood recipe in the same shape with the corresponding output
     //   if so, also add that
-    static List<Set<Item>> groupAllByShape(
+    static List<Group> groupAllByShape(
         RecipeManager manager,
         HolderLookup.Provider registries
     ) {
@@ -200,7 +278,7 @@ public class AutoGroups
            .map(recipe -> recipe.value().getResultItem(registries).getItem())
            .collect(Collectors.toSet());
 
-        Map<String, Set<Item>> shapes = new HashMap<>();
+        Map<String, Group> shapes = new HashMap<>();
         for (RecipeHolder<CraftingRecipe> holder : manager.getAllRecipesFor(RecipeType.CRAFTING)) {
             var recipe = holder.value();
             if(recipe.getIngredients().size() > 1) {
@@ -208,14 +286,15 @@ public class AutoGroups
                     .getItem();
                 if (cutterOutputs.contains(output)) {
                     String shape = shapeOf(holder.value());
-                    shapes.computeIfAbsent(shape, k -> new HashSet<>())
-                        .add(output);
+                    if(shape.isEmpty() == false) {
+                        var group = shapes.computeIfAbsent(shape, k -> new Group(new HashSet<>(Set.of(output))));
+                        group.items.add(output);
+                    }
                 }
             }
         }
         return shapes.values().stream()
-            .filter(members -> members.size() > 1)   // one material isn't a group
-            .<Set<Item>>map(HashSet::new)
+            .filter(g -> g.items.size() > 2)   // one material isn't a group
             .toList();
     }
 
@@ -276,12 +355,12 @@ public class AutoGroups
     //   wood can't be cut, so also check the crafting table:
     //   if a recipe uses only one kind of block, and has the same shape as the recipe
     //   for something cuttable, then its output goes in that block's group too
-    static List<Set<Item>> groupAllByMaterial(
+    static List<Group> groupAllByMaterial(
         RecipeManager manager,
         HolderLookup.Provider registries
     ) {
         // material -> { material, stairs, slab, ... }
-        Map<Item, Set<Item>> materials = new HashMap<>();
+        Map<Item, Group> materials = new HashMap<>();
         // outputs that a stonecutter can make; we need these to know which shapes count
         Set<Item> cutterOutputs = new HashSet<>();
 
@@ -291,8 +370,8 @@ public class AutoGroups
             cutterOutputs.add(output);
             for (Ingredient ingredient : holder.value().getIngredients()) {
                 for (ItemStack stack : ingredient.getItems()) { // this should only be one item but we'll let jit decide
-                    materials.computeIfAbsent(stack.getItem(), k -> new HashSet<>(Set.of(k)))
-                             .add(output);
+                    materials.computeIfAbsent(stack.getItem(), k -> new Group(new HashSet<>(Set.of(k))))
+                        .items.add(output);
                 }
             }
         }
@@ -306,6 +385,7 @@ public class AutoGroups
                 cutterOutputs.contains(
                     holder.value().getResultItem(registries).getItem()))
             .map(holder -> shapeOf(holder.value()))
+            .filter(shape -> !shape.isEmpty())
             .collect(Collectors.toSet());
 
         for (RecipeHolder<CraftingRecipe> holder : craftingRecipes) {
@@ -329,21 +409,20 @@ public class AutoGroups
                     {
                         // set material -> { ... recipeOutput ... }
                         // by which I mean add recipeOutput to the set that material maps to
-                        materials.computeIfAbsent(material, k -> new HashSet<>(Set.of(k)))
-                            .add(recipeOutput);
+                        materials.computeIfAbsent(material, k -> new Group(new HashSet<>(Set.of(k))))
+                            .items.add(recipeOutput);
                     }
                 }
             }
         }
 
         return materials.values().stream()
-            .filter(members -> members.size() > 1)   // a material by itself isn't a group
-            .<Set<Item>>map(HashSet::new)
+            .filter(g -> g.items.size() > 2)   // a material by itself isn't a group
             .toList();
     }
 
     // jei/emi entries that show up multiple times with different data values but the same item id, like minecraft:potion
-    static List<Set<Item>> getVariants()
+    static List<Group> getVariants()
     {
         Map<Item, Integer> counts = new HashMap<>();
         for (EmiStack stack : EmiApi.getIndexStacks()) {
@@ -351,12 +430,13 @@ public class AutoGroups
             counts.merge(stack.getItemStack().getItem(), 1, Integer::sum);
         }
         return counts.entrySet().stream()
-             .filter(entry -> entry.getValue() > 1)
-             .map(entry -> Set.of(entry.getKey()))
-             .toList();
+            .filter(entry -> entry.getValue() > 1)
+            // set of 1 item because variants are all under the same item id
+            .map(entry -> new Group(new HashSet<>(Set.of(entry.getKey()))))
+            .toList();
     }
 
-    static void writeGroups(Path dir, List<Set<Item>> groups)
+    static void writeGroups(Path dir, List<Group> groups)
         throws IOException
     {
         Files.createDirectories(dir);
@@ -366,20 +446,24 @@ public class AutoGroups
             }
         }
         var gson = new Gson();
-        int n = 0;
-        for (Set<Item> group : groups) {
+        int i = 0;
+        for (Group group : groups) {
             // the items only become id strings here, when we serialize
-            var contents = group.stream()
+            var contents = group.items.stream()
                 .map(AutoGroups::getId)
                 .sorted()
                 .toList();
-            var json = Map.of(
-                "id", "autogroups:g" + n,
-                "type", "remi:group",
-                "priority", 1,
-                "contents", contents);
-            Files.writeString(dir.resolve("g" + n + ".json"), gson.toJson(json));
-            n++;
+            if (suppressedGroups.get().contains(group.name()) == false) { // don't write group if it's suppressed
+                var json = Map.of(
+                    "id", "autogroups:" + group.name() + i,
+                    "type", "remi:group",
+                    "priority", 2,
+                    "name", group.name(),
+                    "contents", contents
+                );
+                Files.writeString(dir.resolve(group.name() + i + ".json"), gson.toJson(json));
+                i++;
+            }
         }
     }
 }

@@ -3,7 +3,7 @@ loaderVersion="[4,)"
 license="MIT"
 [[mods]]
 modId="autogroups"
-version="7.0"
+version="7.1"
 displayName="Auto Groups"
 description="Generates REMI stack groups for color sets, dyeing and stonecutting."
 [[mixins]]
