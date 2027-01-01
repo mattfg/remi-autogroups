@@ -3,12 +3,16 @@ package autogroups;
 import java.io.IOException;
 import java.nio.file.*;
 import java.util.*;
+import java.util.function.Predicate;
 import java.util.regex.*;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import java.util.stream.StreamSupport;
 
 import com.google.gson.Gson;
-
+import net.minecraft.core.Holder;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.tags.TagKey;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -54,9 +58,9 @@ public class AutoGroups
             .define("groupByShape", false);
         dumpIds = builder.comment("dump JEI entries to logs folder")
             .define("dumpIds", false);
-        suppressedGroups = builder.comment("Names of groups that are not written")
+        suppressedGroups = builder.comment("If a group by this name would be generated, do not generate it.")
             .defineListAllowEmpty("suppressedGroups", List.of(), () -> "", o -> o instanceof String);
-        skippedBlocks = builder.comment("block=n leaves the block out of the first n groups that would include it")
+        skippedBlocks = builder.comment("When attempting to put `block` in a group, skip the first n times we would")
             .defineListAllowEmpty("skippedBlocks", List.of(), () -> "minecraft:stone=1",
             o -> o instanceof String entry && entry.matches("[a-z0-9_.-]+:[a-z0-9_./-]+=\\d{1,6}"));
 
@@ -79,7 +83,10 @@ public class AutoGroups
         }
 
         public String name() {
-	        return Objects.requireNonNullElseGet(name, this::guessName);
+            if (name == null) {
+                name = guessName();
+            }
+            return name;
         }
 
         private String guessName()
@@ -115,8 +122,10 @@ public class AutoGroups
             }
 
             groups.addAll(inStableOrder(getVariants()));
+            groups.removeIf(group -> suppressedGroups.get().contains(group.name()));
 
             skipBlocks(groups);
+            groups.removeIf(group -> group.items.size() < 2);
 
             writeGroups(FMLPaths.CONFIGDIR.get().resolve("remi/stack_groups/autogroups"), groups);
         } catch (Exception e) {
@@ -133,24 +142,52 @@ public class AutoGroups
              .toList();
     }
 
-    // we add the blocks to every group and remi takes care of only putting it in one,
-    // so we can just remove it from the first n groups
+    static Set<Item> getItemsMatchingTag(String tagId) { // without the leading '#'
+        var tag = TagKey.create(Registries.ITEM, ResourceLocation.parse(tagId));
+        return StreamSupport.stream(BuiltInRegistries.ITEM.getTagOrEmpty(tag).spliterator(), false)
+            .map(Holder::value)
+            .collect(Collectors.toSet());
+    }
+
+    static Set<Item> getItemsMatchingRegex(String regex) {
+        var pattern = Pattern.compile(regex);
+        return BuiltInRegistries.ITEM.stream()
+            .filter(item -> pattern.matcher(getId(item)).matches())
+            .collect(Collectors.toSet());
+    }
+
+    // leave each matching block out of the first n groups that include it
     private static void skipBlocks(List<Group> groups)
     {
-         Map<String, Integer> skipsLeft = new HashMap<>();
-         for (String entry : skippedBlocks.get()) {
-             String[] parts = entry.split("=");
-             skipsLeft.merge(parts[0], Integer.parseInt(parts[1]), Integer::sum);
-         }
-         for (Group group : groups) {
-             group.items.removeIf(item -> {
-                 String id = getId(item);
-                 int left = skipsLeft.getOrDefault(id, 0);
-                 if (left > 0) skipsLeft.put(id, left - 1);
-                 return left > 0;
-             });
-         }
-         groups.removeIf(group -> group.items.isEmpty());
+        Map<Set<Item>, Integer> skips = new LinkedHashMap<>(); // items a selector matches -> skips it has left
+        for(var entry : skippedBlocks.get()) {
+            var eq = entry.lastIndexOf('=');
+            var n = Integer.parseInt(entry.substring(eq+1));
+            var selector = entry.substring(0, eq);
+            Set<Item> matches;
+            if(selector.startsWith("#")) { // tag
+                matches = getItemsMatchingTag(selector.substring(1));
+            } else {
+                matches = getItemsMatchingRegex(selector);
+            }
+            skips.merge(matches, n, Integer::sum);
+        }
+
+        // now that the thing is populated we need to actually use it
+        // each group we come across, if there's a skip that applies to that group,
+        // then remove the first item the skip applies to and decrement it by 1
+        for (var group : groups) {
+            for(var skip : skips.entrySet()) {
+                var confirmedSkips = new HashSet<Item>();
+                for (var item : group.items.stream().sorted(Comparator.comparing(AutoGroups::getId)).toList()) {
+                    if(skip.getKey().contains(item) && confirmedSkips.size() < skip.getValue()) {
+                        confirmedSkips.add(item);
+                    }
+                }
+                skips.put(skip.getKey(), skip.getValue() - confirmedSkips.size());
+                group.items.removeAll(confirmedSkips);
+            }
+        }
     }
 
     // a dyedPair is a base block (the thing that gets dyed) and the result block
@@ -453,17 +490,15 @@ public class AutoGroups
                 .map(AutoGroups::getId)
                 .sorted()
                 .toList();
-            if (suppressedGroups.get().contains(group.name()) == false) { // don't write group if it's suppressed
-                var json = Map.of(
-                    "id", "autogroups:" + group.name() + i,
-                    "type", "remi:group",
-                    "priority", 2,
-                    "name", group.name(),
-                    "contents", contents
-                );
-                Files.writeString(dir.resolve(group.name() + i + ".json"), gson.toJson(json));
-                i++;
-            }
+            var json = Map.of(
+                "id", "autogroups:" + group.name() + i,
+                "type", "remi:group",
+                "priority", 2,
+                "name", group.name(),
+                "contents", contents
+            );
+            Files.writeString(dir.resolve(group.name() + i + ".json"), gson.toJson(json));
+            i++;
         }
     }
 }

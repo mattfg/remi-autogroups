@@ -4,7 +4,13 @@ plugins {
 }
 
 group = 'autogroups'
-version = '7.1' // also set in src/main/resources/META-INF/neoforge.mods.toml
+tasks.named('processResources') {
+    def modVersion = project.version
+    inputs.property 'version', modVersion
+    filesMatching('META-INF/neoforge.mods.toml') {
+        expand(version: modVersion)
+    }
+}
 base.archivesName = 'autogroups'
 java.toolchain.languageVersion = JavaLanguageVersion.of(21)
 
